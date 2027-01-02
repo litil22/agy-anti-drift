@@ -74,6 +74,16 @@ HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]{6,}")
 DUR_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|us|ns|s)\b")
 WS_RE = re.compile(r"\s+")
 SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+SCHEMA_CONTEXT_RE = re.compile(
+    r"\b(?:KeyError|AttributeError|ImportError|ModuleNotFoundError|ValidationError|JSONDecodeError|"
+    r"invalid arguments|unknown field|protojson|context length exceeded|maximum context length|"
+    r"prompt is too long|RESOURCE_EXHAUSTED)\b",
+    re.IGNORECASE,
+)
+ARGUMENT_TYPE_ERROR_RE = re.compile(
+    r"\bTypeError\s*:[^\n]*(?:argument|keyword|signature|positional parameter)",
+    re.IGNORECASE,
+)
 
 
 def _env_int(name, default, minimum=0):
@@ -132,6 +142,8 @@ def get_thresholds():
         "hard_errs": _env_int("AGY_DRIFT_HARD_ERRS", 3, 2),
         "hard_repeats": _env_int("AGY_DRIFT_HARD_REPEATS", 4, 2),
         "hard_pingpong": _env_int("AGY_DRIFT_HARD_PINGPONG", 6, 4),
+        "monologue_turns": _env_int("AGY_DRIFT_MONOLOGUE_TURNS", 3, 2),
+        "hard_schema_errs": _env_int("AGY_DRIFT_HARD_SCHEMA_ERRS", 3, 2),
     }
 
 
@@ -159,6 +171,9 @@ def default_state(now):
         "last_nudge_ts": 0.0,
         "last_nudge_tool_count": 0,
         "recent_calls": [],
+        # Byte position and file identity, not transcript contents or paths.
+        "monologue_boundary": None,
+        "schema_turn_start_count": 0,
         "consecutive_err_hash": "",
         "consecutive_err_count": 0,
         "soft_trips": 0,
@@ -310,6 +325,16 @@ def hash_error(err):
     return hashlib.sha256(norm.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
 
+def classify_error(err):
+    """Classify schema/symbol/context failures without storing raw error text."""
+    if not err:
+        return ""
+    text = err if isinstance(err, str) else json.dumps(err, ensure_ascii=False)
+    if SCHEMA_CONTEXT_RE.search(text) or ARGUMENT_TYPE_ERROR_RE.search(text):
+        return "schema_context"
+    return ""
+
+
 def _parse_timestamp(value):
     if isinstance(value, (int, float)):
         ts = float(value)
@@ -380,6 +405,82 @@ def _is_user_input_entry(obj):
     source = str(obj.get("source") or "").upper()
     role = str(obj.get("role") or "").lower()
     return entry_type == "USER_INPUT" or source.startswith("USER") or role == "user"
+
+
+def _transcript_marker(transcript_path):
+    if not transcript_path:
+        return None
+    try:
+        st = os.stat(os.path.expanduser(transcript_path))
+        return [st.st_dev, st.st_ino, st.st_size]
+    except OSError:
+        return None
+
+
+def _scan_monologue(transcript_path, boundary):
+    """Count consecutive visible assistant turns after the last progress boundary.
+
+    A tool/user event, unknown entry, malformed JSON, or incomplete tool call
+    breaks the streak. The byte boundary also handles new turns and actual
+    PostToolUse progress when a transcript has not recorded those events yet.
+    """
+    if not transcript_path:
+        return 0, None, False
+    try:
+        if not os.path.isfile(os.path.expanduser(transcript_path)):
+            return 0, None, False
+        with open(os.path.expanduser(transcript_path), "rb") as fh:
+            st = os.fstat(fh.fileno())
+            marker = [st.st_dev, st.st_ino, st.st_size]
+            start = max(0, st.st_size - TRANSCRIPT_TAIL_BYTES)
+            if boundary is not None:
+                if (
+                    not isinstance(boundary, list) or len(boundary) != 3
+                    or not all(isinstance(v, int) and v >= 0 for v in boundary)
+                    or boundary[:2] != marker[:2] or boundary[2] > st.st_size
+                ):
+                    # New or truncated transcript: never infer a stall from
+                    # text that may have belonged to a different user turn.
+                    return 0, marker, True
+                start = max(start, boundary[2])
+            if start:
+                fh.seek(start - 1)
+                partial = fh.read(1) != b"\n"
+            else:
+                partial = False
+            fh.seek(start)
+            tail = fh.read(st.st_size - start)
+        if partial:
+            _, sep, tail = tail.partition(b"\n")
+            if not sep:
+                return 0, marker, False
+        count = 0
+        for line in tail.splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except (ValueError, UnicodeError):
+                count = 0
+                continue
+            if not isinstance(obj, dict) or _is_user_input_entry(obj):
+                count = 0
+                continue
+            parts = obj.get("content")
+            tool_parts = isinstance(parts, list) and any(
+                isinstance(part, dict) and part.get("type") in {"tool_use", "tool_call", "function_call", "tool_result"}
+                for part in parts
+            )
+            if (
+                obj.get("tool_calls") or obj.get("toolCalls") or obj.get("toolCall")
+                or obj.get("function_call") or tool_parts or not _is_visible_assistant_entry(obj)
+            ):
+                count = 0
+                continue
+            count += 1
+        return count, marker, False
+    except (OSError, ValueError, TypeError):
+        return 0, None, False
 
 
 def scan_transcript_timestamps(transcript_path):
@@ -495,7 +596,10 @@ def handle_post_tool(payload, state_dir, mode, now):
     state["tools_since_visible"] = int(state.get("tools_since_visible", 0)) + 1
 
     recent = list(state.get("recent_calls") or [])
-    recent.append({"tool": tool, "args_hash": args_h, "err_hash": err_h, "ts": round(now, 3)})
+    recent.append({
+        "tool": tool, "args_hash": args_h, "err_hash": err_h,
+        "err_class": classify_error(err_val), "ts": round(now, 3),
+    })
     state["recent_calls"] = recent[-RECENT_CALLS_LIMIT:]
 
     if err_h:
@@ -509,6 +613,9 @@ def handle_post_tool(payload, state_dir, mode, now):
         state["consecutive_err_count"] = 0
 
     transcript_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "")
+    # If the hook omitted the transcript path, establish a conservative
+    # boundary the next time it is available instead of rereading old turns.
+    state["monologue_boundary"] = _transcript_marker(transcript_path) if transcript_path else []
     if transcript_path:
         maybe_reset_on_visible(
             state,
@@ -542,18 +649,28 @@ def handle_pre_invocation(payload, state_dir, mode, now):
     # Reset the silence timer and per-turn silent tool counter at the start of a brand-new user turn
     # so human AFK idle time between prompts never triggers a false silence nudge on the next turn.
     if invocation_num == 0:
-        if os.path.isfile(spath):
+        if os.path.isfile(spath) or transcript_path:
             state = load_state(spath, now)
             state["last_visible_ts"] = now
             state["tools_since_visible"] = 0
+            state["monologue_boundary"] = _transcript_marker(transcript_path)
+            state["schema_turn_start_count"] = int(state.get("tool_count", 0))
             state["updated_ts"] = now
             save_state(spath, state)
         return {}
 
-    if not os.path.isfile(spath):
+    if not os.path.isfile(spath) and not transcript_path:
         return {}
 
     state = load_state(spath, now)
+    boundary = state.get("monologue_boundary")
+    if boundary is None and state.get("recent_calls"):
+        # A pre-upgrade session has no reliable boundary for its old text.
+        boundary = []
+    monologue_turns, monologue_end, transcript_changed = _scan_monologue(transcript_path, boundary)
+    if transcript_changed:
+        state["monologue_boundary"] = monologue_end
+        save_state(spath, state)
     if transcript_path:
         if maybe_reset_on_visible(
             state,
@@ -573,6 +690,9 @@ def handle_pre_invocation(payload, state_dir, mode, now):
     consec_errs = int(state.get("consecutive_err_count", 0))
 
     reasons = []
+    monologue_stall = monologue_turns >= th["monologue_turns"]
+    if monologue_stall:
+        reasons.append(f"monologue_stall={monologue_turns}")
     if consec_errs >= 2:
         reasons.append(f"consecutive_errors={consec_errs}")
     if tools_since_visible >= th["soft_tools"]:
@@ -588,7 +708,7 @@ def handle_pre_invocation(payload, state_dir, mode, now):
     if last_nudge_ts > 0:
         if (now - last_nudge_ts) < th["debounce_sec"]:
             return {}
-        if (tool_count - last_nudge_tools) < DEBOUNCE_MIN_NEW_TOOLS:
+        if not monologue_stall and (tool_count - last_nudge_tools) < DEBOUNCE_MIN_NEW_TOOLS:
             return {}
 
     reason_str = ", ".join(reasons)
@@ -598,6 +718,10 @@ def handle_pre_invocation(payload, state_dir, mode, now):
     state["soft_trips"] = int(state.get("soft_trips", 0)) + 1
     state["last_nudge_ts"] = now
     state["last_nudge_tool_count"] = tool_count
+    # A new monologue nudge requires fresh consecutive turns, not repeated
+    # PreInvocation calls against the same transcript tail.
+    if monologue_end is not None:
+        state["monologue_boundary"] = monologue_end
     state["updated_ts"] = now
     save_state(spath, state)
 
@@ -713,6 +837,27 @@ def detect_hard_loop(state, tool, args_h, th):
                         f"{hard_pingpong}x alternating ping-pong ({even_t[0]} <-> {odd_t[0]}) "
                         f"with unchanged error ({prior_errs[0][:8]})"
                     )
+
+    # Signature 5: varying schema/context failures without grounded progress.
+    # Allow the incoming edit to break the streak as well; existing detectors
+    # still guard repeated/reverted edits, and escape hatches bypass all denies.
+    hard_schema_errs = th["hard_schema_errs"]
+    since_user_turn = int(state.get("tool_count", 0)) - int(state.get("schema_turn_start_count", 0))
+    if tool.lower() not in EDIT_TOOLS and min(len(recent), since_user_turn) >= hard_schema_errs:
+        tail = recent[-hard_schema_errs:]
+        if (
+            all(
+                c.get("err_class") == "schema_context"
+                and str(c.get("tool", "")).lower() not in ESCAPE_HATCH_TOOLS | EDIT_TOOLS
+                for c in tail
+            )
+            # Identical errors/calls are already handled by Signatures 1–3.
+            # In particular, preserve the existing genuine-pivot exemption
+            # after an identical-error trip rather than locking every command.
+            and len({c.get("err_hash") for c in tail}) > 1
+            and len({(c.get("tool"), c.get("args_hash")) for c in tail}) > 1
+        ):
+            return f"{hard_schema_errs}x consecutive schema_context errors without inspection or edit"
 
     return None
 

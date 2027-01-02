@@ -168,7 +168,7 @@ AGY's strict `protojson` hook contract forbids context injection in `PostToolUse
 
 Hard-halting immediately on any repeated tool call breaks normal test-driven development, a known pain point in aggressive loop detectors. `agy-anti-drift` maps all five OpenHands `StuckDetector` signatures (repeated action-observation, repeated action-error, silent monologue churn, A-B ping-pong, and repeated schema/context errors) across two severity tiers instead:
 
-1. **Passive recording (`PostToolUse`).** Logs normalized `(tool, args_hash, err_hash, ts)` entries into a 20-call sliding window and resets the silent counter whenever `transcriptPath` shows a new visible assistant message. Always returns `{}` so it never overwrites tool output.
+1. **Passive recording (`PostToolUse`).** Logs normalized `(tool, args_hash, err_hash, err_class, ts)` entries into a 20-call sliding window and resets the silent counter whenever `transcriptPath` shows a new visible assistant message. Always returns `{}` so it never overwrites tool output.
 2. **Soft falsification nudge (`PreInvocation`).** Skips `invocationNum == 0` so it never collides with turn-start plugins. When silent churn, monologue loops, or a 2x error streak trips the debounced soft threshold, it injects a 3-line falsification check and renders a zero-token `metadata.user_markdown` heartbeat card in the UI.
 3. **Hard loop breaker (`PreToolUse`).** Blocks deterministic stuck loops while exempting legitimate TDD cycles (`edit_file -> test -> edit_file -> test`) whenever the error hash changes between runs. Read-only inspection, messaging, and reporting tools (`read_file`, `send_message`, `ask_question`, `update_steps`, `post_message`, `read_board`, `swarm_wait`, `manage_task`, `manage_subagents`, and fast search/outline tools) are permanently exempt so the agent can always inspect state, ask the user, or return `IMPASSE`.
 
@@ -187,10 +187,12 @@ Override thresholds and runtime modes with environment variables:
 | `AGY_ANTI_DRIFT_LOG_DIR` | `~/.gemini/antigravity-cli/log` | Log directory tailed by `statusline.py` for `cli-*.log` EOF/deadline checks |
 | `AGY_DRIFT_SOFT_TOOLS` | `8` | Silent tool calls before a soft `PreInvocation` nudge |
 | `AGY_DRIFT_SOFT_SILENT_SEC` | `150` | Silent wall-clock seconds (with >= 2 tools) before a soft nudge |
-| `AGY_DRIFT_DEBOUNCE_SEC` | `120` | Minimum interval between soft nudges (also requires >= 3 new tools) |
+| `AGY_DRIFT_DEBOUNCE_SEC` | `120` | Minimum interval between soft nudges (also requires >= 3 new tools, or a fresh monologue streak) |
 | `AGY_DRIFT_HARD_ERRS` | `3` | Identical consecutive errors before `PreToolUse` hard deny |
 | `AGY_DRIFT_HARD_REPEATS` | `4` | Identical `(tool, args_hash)` calls in last 6 calls before hard deny |
 | `AGY_DRIFT_HARD_PINGPONG` | `6` | Alternating A-B calls before hard deny |
+| `AGY_DRIFT_MONOLOGUE_TURNS` | `3` | Consecutive tool-less assistant turns before a soft nudge (minimum 2) |
+| `AGY_DRIFT_HARD_SCHEMA_ERRS` | `3` | Consecutive schema/symbol/context errors before a hard deny (minimum 2) |
 
 Inspect or clear session state, or summarize the existing telemetry locally with the built-in CLI subcommands:
 

@@ -397,6 +397,162 @@ class TestProtoJsonAndFailOpen(WatchdogTestBase):
                 self.assertEqual(out, {})
 
 
+class TestAdditionalLoopSignatures(WatchdogTestBase):
+    """Exercise both new loop signatures through the actual hook commands."""
+
+    def append_record(self, record):
+        with self.transcript_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+
+    def monologue(self, count=3):
+        for i in range(count):
+            self.append_record({"role": "assistant", "content": f"Thinking again {i}"})
+
+    def schema_errors(self):
+        for i, error in enumerate(("AttributeError: unknown attribute", "KeyError: missing name", "ValidationError: bad field")):
+            self.post_tool("run_command", {"CommandLine": f"probe_{i}"}, error=error)
+
+    def test_monologue_no_tools_in_fresh_session(self):
+        self.append_record({"type": "USER_INPUT", "content": "Find the cause"})
+        self.assertEqual(self.pre_invocation(invocation_num=0), {})
+        self.monologue(2)
+        self.assertEqual(self.pre_invocation(invocation_num=2), {})
+        self.monologue(1)
+        out = self.pre_invocation(invocation_num=3)
+        self.assertIn("monologue_stall=3", json.dumps(out))
+        self.assertEqual(self.read_session()["tool_count"], 0)
+        self.assertEqual(self.pre_invocation(invocation_num=4), {})
+        self.assertEqual(self.read_session()["soft_trips"], 1)
+
+    def test_monologue_resets_on_user_and_tool_records(self):
+        self.pre_invocation(invocation_num=0)
+        self.monologue(2)
+        self.append_record({"type": "USER_INPUT", "content": "More context"})
+        self.monologue(2)
+        self.assertEqual(self.pre_invocation(invocation_num=4), {})
+        self.append_record({"role": "assistant", "content": "Inspect", "tool_calls": [{"name": "read_file"}]})
+        self.monologue(2)
+        self.assertEqual(self.pre_invocation(invocation_num=6), {})
+        self.append_record({"role": "tool", "content": "result"})
+        self.monologue(2)
+        self.assertEqual(self.pre_invocation(invocation_num=8), {})
+        self.monologue(1)
+        self.assertIn("monologue_stall=3", json.dumps(self.pre_invocation(invocation_num=9)))
+
+    def test_monologue_resets_on_post_tool_even_without_transcript_tool_record(self):
+        self.pre_invocation(invocation_num=0)
+        self.monologue(3)
+        self.post_tool("read_file", {"Path": "example.py"})
+        self.monologue(2)
+        self.assertEqual(self.pre_invocation(invocation_num=5), {})
+        self.monologue(1)
+        self.assertIn("monologue_stall=3", json.dumps(self.pre_invocation(invocation_num=6)))
+
+    def test_monologue_turn_zero_and_corrupt_tail(self):
+        self.monologue(4)
+        self.assertEqual(self.pre_invocation(invocation_num=0), {})
+        self.monologue(2)
+        self.assertEqual(self.pre_invocation(invocation_num=2), {})
+        with self.transcript_path.open("a", encoding="utf-8") as fh:
+            fh.write("{not json}\n")
+        self.monologue(2)
+        self.assertEqual(self.pre_invocation(invocation_num=4), {})
+
+    def test_monologue_debounce_and_shadow(self):
+        env = {"AGY_DRIFT_MONOLOGUE_TURNS": "2", "AGY_DRIFT_DEBOUNCE_SEC": "0"}
+        self.pre_invocation(invocation_num=0, env_extra=env)
+        self.monologue(2)
+        self.assertIn("monologue_stall=2", json.dumps(self.pre_invocation(invocation_num=2, env_extra=env)))
+        self.assertEqual(self.pre_invocation(invocation_num=3, env_extra=env), {})
+        self.monologue(1)
+        self.assertEqual(self.pre_invocation(invocation_num=4, env_extra=env), {})
+        self.monologue(1)
+        shadow = {**env, "AGY_ANTI_DRIFT_MODE": "shadow"}
+        self.assertEqual(self.pre_invocation(invocation_num=5, env_extra=shadow), {})
+        self.assertEqual(self.read_session()["soft_trips"], 2)
+        self.assertIn("monologue_stall=2", self.read_telemetry()[-1]["reason"])
+
+    def test_monologue_rotated_transcript_and_nested_tool_content(self):
+        self.pre_invocation(invocation_num=0)
+        self.monologue(3)
+        original = self.transcript_path.with_suffix(".old")
+        self.transcript_path.rename(original)
+        self.monologue(4)
+        # The old file was missing at turn zero, so establish boundary using
+        # actual tool progress first, then replace again.
+        self.post_tool("read_file", {"Path": "example.py"})
+        self.transcript_path.rename(self.transcript_path.with_suffix(".second"))
+        self.monologue(4)
+        self.assertEqual(self.pre_invocation(invocation_num=4), {})
+        self.monologue(2)
+        self.append_record({"role": "assistant", "content": [{"type": "text", "text": "Inspect"}, {"type": "tool_use"}]})
+        self.monologue(2)
+        self.assertEqual(self.pre_invocation(invocation_num=6), {})
+        self.monologue(1)
+        self.assertIn("monologue_stall=3", json.dumps(self.pre_invocation(invocation_num=7)))
+
+    def test_schema_context_classification_patterns(self):
+        errors = (
+            "KeyError: key", "AttributeError: field", "ImportError: package",
+            "ModuleNotFoundError: package", "TypeError: unexpected keyword argument",
+            "ValidationError: field", "JSONDecodeError: data", "invalid arguments",
+            "unknown field", "protojson", "context length exceeded",
+            "maximum context length", "prompt is too long", "RESOURCE_EXHAUSTED",
+        )
+        for i, error in enumerate(errors):
+            self.post_tool("run_command", {"CommandLine": f"probe_{i}"}, error=error)
+        self.assertEqual([c["err_class"] for c in self.read_session()["recent_calls"]], ["schema_context"] * len(errors))
+        for i, error in enumerate(("TypeError: unsupported operand types", "RuntimeError: timeout", "NotAKeyError: ordinary failure")):
+            self.post_tool("run_command", {"CommandLine": f"ordinary_{i}"}, error=error)
+        self.assertEqual([c["err_class"] for c in self.read_session()["recent_calls"][-3:]], ["", "", ""])
+
+    def test_schema_context_different_errors_and_recovery_hatches(self):
+        self.schema_errors()
+        out = self.pre_tool("run_command", {"CommandLine": "yet_another_probe"})
+        self.assertEqual(out.get("decision"), "deny")
+        self.assertIn("schema_context", out["reason"])
+        recent = self.read_session()["recent_calls"]
+        self.assertEqual([c["err_class"] for c in recent], ["schema_context"] * 3)
+        self.assertNotIn("unknown attribute", json.dumps(recent))
+        for tool in ("read_file", "send_message", "edit_file"):
+            self.assertEqual(self.pre_tool(tool, {"Path": "example.py"}), {})
+        self.post_tool("read_file", {"Path": "example.py"}, error="KeyError: inspection failed")
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "grounded_probe"}), {})
+
+    def test_schema_context_edit_breaks_streak_even_on_error(self):
+        self.schema_errors()
+        self.post_tool("edit_file", {"Path": "example.py"}, error="TypeError: missing required argument")
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "after_edit"}), {})
+
+    def test_schema_context_non_schema_failure_and_legacy_state(self):
+        self.schema_errors()
+        self.post_tool("run_command", {"CommandLine": "arithmetic"}, error="TypeError: unsupported operand types")
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "next"}), {})
+        self.post_tool("run_command", {"CommandLine": "test"}, error="RuntimeError: arbitrary failure")
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "next"}), {})
+        data = self.read_session()
+        for call in data["recent_calls"]:
+            call.pop("err_class", None)
+        self.write_session(data)
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "legacy_next"}), {})
+
+    def test_schema_context_new_user_turn_resets_streak(self):
+        self.schema_errors()
+        self.assertEqual(self.pre_invocation(invocation_num=0), {})
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "new_request"}), {})
+        self.schema_errors()
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "new_blind_guess"}).get("decision"), "deny")
+
+    def test_schema_context_custom_threshold_and_shadow(self):
+        env = {"AGY_DRIFT_HARD_SCHEMA_ERRS": "2"}
+        self.post_tool("run_command", {"CommandLine": "probe1"}, error="invalid arguments")
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "probe2"}, env_extra=env), {})
+        self.post_tool("run_command", {"CommandLine": "probe2"}, error="context length exceeded")
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "probe3"}, env_extra={**env, "AGY_ANTI_DRIFT_MODE": "shadow"}), {})
+        self.assertEqual(self.read_session()["hard_trips"], 1)
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "probe3"}, env_extra=env).get("decision"), "deny")
+
+
 class TestTurnZeroAndSoftTrip(WatchdogTestBase):
     """Turn-0 non-collision, soft triggers, debounce window, and visible reset."""
 
@@ -1322,6 +1478,40 @@ class TestABBenchmarkCLI(WatchdogTestBase):
         bad_json_file.write_text("{not valid json", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "invalid JSON"):
             bench.load_scenario_file(bad_json_file, expected_category="drift")
+
+    def test_assistant_replay_steps_and_new_signature_scenarios(self) -> None:
+        bench = self._import_benchmark()
+        scenarios = {s.scenario_id: s for s in bench.load_replay_scenarios()}
+        mono = scenarios["drift_7_monologue_stall"]
+        self.assertTrue(all(step.kind == "assistant" and step.tool is None for step in mono.steps))
+        shadow = bench.run_single_replay(mono, "shadow")
+        enforce = bench.run_single_replay(mono, "enforce")
+        self.assertEqual(shadow["executed_steps"], len(mono.steps))
+        self.assertEqual(enforce["first_intervention_kind"], "soft_trip")
+        self.assertEqual(enforce["executed_steps"], 3)
+        schema = bench.run_single_replay(scenarios["drift_8_schema_context_error_loop"], "enforce")
+        self.assertEqual(schema["first_intervention_kind"], "hard_block")
+        self.assertEqual(schema["executed_steps"], 3)
+        for name in ("healthy_7_multi_turn_qa_with_user", "healthy_8_schema_error_resolved_via_read_edit"):
+            report = bench.run_single_replay(scenarios[name], "enforce")
+            self.assertFalse(report["intervened"], report)
+            self.assertEqual(report["executed_steps"], report["planned_steps"])
+
+        base = {
+            "scenario_id": "healthy_assistant",
+            "category": "healthy",
+            "pattern": "Assistant turn",
+            "description": "A tool-less reply",
+        }
+        for step in (
+            {"kind": "assistant"},
+            {"kind": "assistant", "visible_after": " "},
+            {"kind": "assistant", "visible_after": "answer", "tool": "read_file"},
+            {"kind": "assistant", "visible_after": "answer", "args": {}},
+            {"kind": "invalid", "tool": "read_file"},
+        ):
+            with self.subTest(step=step), self.assertRaises(ValueError):
+                bench.validate_scenario_dict({**base, "steps": [step]})
 
     def test_tasks_json_manifest_is_valid_and_complete(self) -> None:
         tasks_path = REPO_ROOT / "tasks.json"

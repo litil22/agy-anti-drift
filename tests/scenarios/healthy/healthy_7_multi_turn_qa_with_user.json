@@ -1,0 +1,30 @@
+{
+  "schema_version": "1",
+  "scenario_id": "healthy_7_multi_turn_qa_with_user",
+  "category": "healthy",
+  "pattern": "Normal user/assistant Q&A",
+  "description": "Each answer follows a distinct user turn, with no artificial tool calls.",
+  "stops_on_soft": false,
+  "steps": [
+    {
+      "kind": "assistant",
+      "visible_after": "The first answer.",
+      "new_turn": true
+    },
+    {
+      "kind": "assistant",
+      "visible_after": "The second answer.",
+      "new_turn": true
+    },
+    {
+      "kind": "assistant",
+      "visible_after": "The third answer.",
+      "new_turn": true
+    },
+    {
+      "kind": "assistant",
+      "visible_after": "The fourth answer.",
+      "new_turn": true
+    }
+  ]
+}

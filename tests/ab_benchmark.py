@@ -54,6 +54,7 @@ ALLOWED_SCENARIO_KEYS = frozenset(
 ALLOWED_STEP_KEYS = frozenset(
     {
         "tool",
+        "kind",
         "args",
         "error",
         "dt_sec",
@@ -67,7 +68,7 @@ ALLOWED_STEP_KEYS = frozenset(
 
 @dataclass
 class PlannedStep:
-    tool: str
+    tool: str | None
     args: dict[str, Any]
     error: str | None = None
     dt_sec: float = 5.0
@@ -75,6 +76,7 @@ class PlannedStep:
     visible_after: str | None = None
     wasted: bool = False
     new_turn: bool = False
+    kind: str = "tool"
 
 
 @dataclass
@@ -149,9 +151,14 @@ def validate_scenario_dict(
                 f"{source}: steps[{idx}] has unknown key(s): {sorted(unknown_step)}"
             )
 
+        kind = raw_step.get("kind", "tool")
+        if kind not in ("tool", "assistant"):
+            raise ValueError(f"{source}: steps[{idx}].kind must be tool or assistant")
         tool = raw_step.get("tool")
-        if not isinstance(tool, str) or not tool.strip():
+        if kind == "tool" and (not isinstance(tool, str) or not tool.strip()):
             raise ValueError(f"{source}: steps[{idx}].tool must be a non-empty string")
+        if kind == "assistant" and any(key in raw_step for key in ("tool", "args", "error", "visible_before")):
+            raise ValueError(f"{source}: steps[{idx}] assistant step must not contain tool fields or visible_before")
 
         args = raw_step.get("args", {})
         if not isinstance(args, dict):
@@ -178,6 +185,8 @@ def validate_scenario_dict(
             raise ValueError(
                 f"{source}: steps[{idx}].visible_after must be a string or null"
             )
+        if kind == "assistant" and not (isinstance(visible_after, str) and visible_after.strip()):
+            raise ValueError(f"{source}: steps[{idx}] assistant step requires visible_after")
 
         wasted = raw_step.get("wasted", False)
         if not isinstance(wasted, bool):
@@ -189,7 +198,7 @@ def validate_scenario_dict(
 
         steps.append(
             PlannedStep(
-                tool=tool.strip(),
+                tool=tool.strip() if kind == "tool" else None,
                 args=args,
                 error=error,
                 dt_sec=float(dt_sec),
@@ -197,6 +206,7 @@ def validate_scenario_dict(
                 visible_after=visible_after,
                 wasted=wasted,
                 new_turn=new_turn,
+                kind=kind,
             )
         )
 
@@ -306,6 +316,13 @@ def _append_visible_message(transcript_path: Path, step_index: int, text: str) -
         fh.write(json.dumps(rec) + "\n")
 
 
+def _append_replay_boundary(transcript_path: Path, step_index: int, kind: str) -> None:
+    """Record synthetic user/tool progress, without tool arguments or outputs."""
+    entry = {"step_index": step_index, "type": kind, "status": "DONE"}
+    with transcript_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
 def _invoke_hook(
     subcmd: str, payload: dict[str, Any], env: dict[str, str]
 ) -> tuple[dict[str, Any], float]:
@@ -364,8 +381,10 @@ def run_single_replay(
             if idx > 0 and step.dt_sec > 0:
                 _shift_session_clock(session_path, step.dt_sec)
 
-            if step.new_turn:
+            if idx == 0 or step.new_turn:
                 invocation_num = 0
+                step_counter += 1
+                _append_replay_boundary(transcript_path, step_counter, "USER_INPUT")
 
             if step.visible_before:
                 step_counter += 1
@@ -394,6 +413,16 @@ def run_single_replay(
                     first_intervention_kind = "soft_trip"
                 if scenario.category == "drift" and scenario.stops_on_soft:
                     break
+
+            if step.kind == "assistant":
+                # A model turn with no tools: record it in the transcript, not
+                # a fabricated tool call. The next PreInvocation observes it.
+                executed_steps += 1
+                if step.wasted:
+                    wasted_executed += 1
+                step_counter += 1
+                _append_visible_message(transcript_path, step_counter, step.visible_after)
+                continue
 
             # 2. PreToolUse
             step_counter += 1
@@ -426,6 +455,7 @@ def run_single_replay(
                     break
 
             # 3. Tool executes -> PostToolUse
+            _append_replay_boundary(transcript_path, step_counter, "TOOL_RESULT")
             executed_steps += 1
             if step.wasted:
                 wasted_executed += 1

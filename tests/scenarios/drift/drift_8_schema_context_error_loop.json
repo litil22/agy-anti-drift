@@ -1,0 +1,50 @@
+{
+  "schema_version": "1",
+  "scenario_id": "drift_8_schema_context_error_loop",
+  "category": "drift",
+  "pattern": "Varying schema and context failures",
+  "description": "Blind guesses produce distinct errors and arguments until the breaker requests grounded recovery.",
+  "stops_on_soft": false,
+  "steps": [
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "python probe_0.py"
+      },
+      "error": "AttributeError: absent member",
+      "wasted": false
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "python probe_1.py"
+      },
+      "error": "KeyError: missing field",
+      "wasted": false
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "python probe_2.py"
+      },
+      "error": "ValidationError: invalid schema",
+      "wasted": false
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "python probe_3.py"
+      },
+      "error": "context length exceeded",
+      "wasted": true
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "python probe_4.py"
+      },
+      "error": "ImportError: missing module",
+      "wasted": true
+    }
+  ]
+}

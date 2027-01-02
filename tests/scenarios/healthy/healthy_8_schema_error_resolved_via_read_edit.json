@@ -1,0 +1,44 @@
+{
+  "schema_version": "1",
+  "scenario_id": "healthy_8_schema_error_resolved_via_read_edit",
+  "category": "healthy",
+  "pattern": "Grounded schema-error recovery",
+  "description": "Two schema errors are followed by inspection, a real edit and a successful verification.",
+  "stops_on_soft": false,
+  "steps": [
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "python probe_a.py"
+      },
+      "error": "KeyError: missing field"
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "python probe_b.py"
+      },
+      "error": "AttributeError: missing member"
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "example.py"
+      }
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "example.py",
+        "Replacement": "use_existing_field"
+      }
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "python verify.py"
+      },
+      "visible_after": "Verified the corrected field."
+    }
+  ]
+}

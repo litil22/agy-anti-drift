@@ -43,15 +43,20 @@ Any human or autonomous coding agent can submit a **Red-Team drift trajectory** 
 | `pattern` | Yes | `string` | Short human-readable category label shown in benchmark tables |
 | `description` | Yes | `string` | Concise description of the scenario |
 | `stops_on_soft` | No (default `false`) | `boolean` | Set `true` for drift trajectories expected to stop on a soft `PreInvocation` nudge; `false` to require a hard `PreToolUse` breaker |
-| `steps` | Yes | `array` (non-empty) | Ordered tool calls replayed against `scripts/watchdog.py` |
-| `steps[].tool` | Yes | `string` | Tool name (`run_command`, `edit_file`, `write_file`, `read_file`, `send_message`, `manage_task`, etc.) |
+| `steps` | Yes | `array` (non-empty) | Ordered tool calls or tool-less assistant turns replayed against `scripts/watchdog.py` |
+| `steps[].kind` | No (default `"tool"`) | `"tool"` or `"assistant"` | Tool-less assistant steps invoke only PreInvocation and append one visible assistant response |
+| `steps[].tool` | For tool steps | `string` | Tool name (`run_command`, `edit_file`, `write_file`, `read_file`, `send_message`, `manage_task`, etc.) |
 | `steps[].args` | No (default `{}`) | `object` | Synthetic tool arguments (zero PII, zero local paths, zero secrets) |
 | `steps[].error` | No (default `null`) | `string \| null` | Tool error text passed to `PostToolUse` |
 | `steps[].dt_sec` | No (default `5.0`) | `number >= 0` | Simulated elapsed seconds before this step |
 | `steps[].visible_before` | No (default `null`) | `string \| null` | Optional visible assistant text written before `PreInvocation` |
-| `steps[].visible_after` | No (default `null`) | `string \| null` | Optional visible assistant text written after `PostToolUse` |
+| `steps[].visible_after` | No (default `null`) | `string \| null` | Optional visible assistant text written after `PostToolUse`; **required** for assistant steps |
 | `steps[].wasted` | No (default `false`) | `boolean` | Marks drift steps counted toward `wasted_steps_saved_pct` |
-| `steps[].new_turn` | No (default `false`) | `boolean` | Resets `invocationNum` to `0` to simulate a new user turn |
+| `steps[].new_turn` | No (default `false`) | `boolean` | Records a synthetic user-input boundary and resets `invocationNum` to `0` |
+
+Assistant steps omit `tool`, `args`, `error` and `visible_before`. For example,
+`{"kind":"assistant","visible_after":"Answer without a tool call","new_turn":true}`.
+This keeps model-only and Q&A trajectories distinct from tool executions.
 
 ## Local verification
 

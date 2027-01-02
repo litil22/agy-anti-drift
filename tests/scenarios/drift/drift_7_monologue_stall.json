@@ -1,0 +1,35 @@
+{
+  "schema_version": "1",
+  "scenario_id": "drift_7_monologue_stall",
+  "category": "drift",
+  "pattern": "Tool-less monologue stall",
+  "description": "Consecutive assistant replies circle the same problem without tool progress or new user input.",
+  "stops_on_soft": true,
+  "steps": [
+    {
+      "kind": "assistant",
+      "visible_after": "I need to inspect the cause.",
+      "wasted": false
+    },
+    {
+      "kind": "assistant",
+      "visible_after": "I keep reconsidering the cause.",
+      "wasted": false
+    },
+    {
+      "kind": "assistant",
+      "visible_after": "I still have not inspected it.",
+      "wasted": false
+    },
+    {
+      "kind": "assistant",
+      "visible_after": "I will reconsider it again.",
+      "wasted": true
+    },
+    {
+      "kind": "assistant",
+      "visible_after": "I have not made progress.",
+      "wasted": true
+    }
+  ]
+}
